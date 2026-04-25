@@ -40,7 +40,7 @@ app = create_app(
     TrafficSignalAction,
     TrafficSignalObservation,
     env_name="smartsignal",
-    max_concurrent_envs=1,
+    max_concurrent_envs=64,
 )
 
 # ── Shared demo environment (stateful, for /demo UI only) ─────────────────────
