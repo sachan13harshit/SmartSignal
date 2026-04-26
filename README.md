@@ -1,218 +1,199 @@
 ---
-title: Customer Support Ticket Router
-emoji: 🎫
+title: SmartSignal++
+emoji: 🚦
 colorFrom: green
-colorTo: blue
+colorTo: indigo
 sdk: docker
 pinned: false
 app_port: 7860
 tags:
   - openenv
+  - reinforcement-learning
+  - traffic
+  - grpo
+  - multi-agent
 ---
 
-# Customer Support Ticket Router
+# SmartSignal++ — Multi-Agent Traffic Signal Control with GRPO
 
-An OpenEnv environment where an AI agent reads a customer support ticket and decides how to route it — which team handles it, at what priority, and with what urgency.
+**OpenEnv Hackathon submission** · [Live Demo](https://huggingface.co/spaces/sachan13harshit/smartsignal) · [Training Notebook (Colab)](https://colab.research.google.com/drive/16CK5Mi3AKqZ1lf8xPgh_UJKF-YfQcObQ?usp=sharing) · [Trained Model](https://huggingface.co/sachan13harshit/smartsignal-grpo-qwen2.5-1.5b) · [Blog Post](https://huggingface.co/blog/sachan13harshit/smartsignal-grpo)
 
-This is a real enterprise workflow. Organizations processing thousands of support tickets daily rely on accurate routing to reduce resolution time and improve customer satisfaction.
+A 4×4 grid of 16 traffic intersections. An LLM observes the city, decides which signals to switch, watches the result, and adapts — 3 decision points per episode, real consequences between them.
 
 ---
 
-## What the agent does
+## What the Agent Does
 
-The agent receives a support ticket (subject, body, customer tier) along with team availability data and must output:
+Every 50 simulation steps the LLM:
 
-| Decision | Options |
+1. **Observes** all 16 intersections — queue lengths (N/S/E/W), current phase, neighbor pressure
+2. **Decides** which intersections to switch via `control("3,7,12")` tool call
+3. **Sees the result** — updated grid state after vehicles clear
+4. Repeats **3 times** per 150-step episode
+
+The agent's action at checkpoint 1 changes the state it sees at checkpoint 2.
+
+---
+
+## Environment
+
+### Grid Layout
+
+```
+(0,0)──(0,1)──(0,2)──(0,3)
+  │      │      │      │
+(1,0)──(1,1)──(1,2)──(1,3)
+  │      │      │      │
+(2,0)──(2,1)──(2,2)──(2,3)
+  │      │      │      │
+(3,0)──(3,1)──(3,2)──(3,3)
+```
+
+Each intersection has index 0–15 (`row × 4 + col`). At every step, the agent submits a list of 16 binary actions — `1` = request phase switch, `0` = hold.
+
+### Phase Mechanics
+
+Each intersection alternates between two phases:
+- **NS↕** — North/South vehicles move, East/West queue
+- **EW↔** — East/West vehicles move, North/South queue
+
+A switch only executes if `phase_timer ≥ MIN_GREEN_TIME (4)` — preventing rapid oscillation.
+
+### Observation (per intersection)
+
+| Field | Description |
 |---|---|
-| **Primary Team** | Billing · Tech Support · Account · Product · Escalations |
-| **Priority** | low · medium · high |
-| **Urgency** | low · medium · high |
+| `queue_north/south/east/west` | Vehicles waiting in each direction |
+| `current_phase` | 0 = NS active, 1 = EW active |
+| `neighbor_pressure` | Avg queue of adjacent intersections |
+| `*` marker | Blocked direction has 4+ more vehicles than active |
+
+### Reward / Score
+
+```
+score = cumulative_throughput / (initial_queue + total_arrivals)
+```
+
+Clipped to `[0.01, 0.99]`. A score of 0.99 means nearly every vehicle that entered the grid was cleared.
+
+### Difficulty Levels
+
+| Task | Arrival rate λ | Steps | Shock event |
+|---|---|---|---|
+| easy | 0.3 veh/step/dir | 50 | — |
+| medium | 0.5 | 100 | — |
+| hard | 0.7 | 150 | +20 veh surge at step 60 |
+| *stress* | *1.1* | *150* | *+20 veh surge* |
+
+*Stress is training-only. At λ=1.1, arrivals (70.4/step) outpace what the grid can dispatch (33.6/step) — queues build faster than they clear, so switching decisions actually matter.*
 
 ---
 
-## Observation Space
+## GRPO Training
 
-```
-ticket_subject         str    — One-line summary of the issue
-ticket_body            str    — Full description written by the customer
-customer_tier          str    — standard | premium | enterprise
-team_status            list   — Per team: name, queue_length, avg_resolution_time_min, specialization
-resolution_history     list   — Last 3 resolved tickets: team, issue_type, success, resolution_time_min
-task_type              str    — easy | medium | hard | dynamic
-scenario_id            str    — Unique scenario identifier
-```
+### Why standard scenarios don't work for training
 
-## Action Space
+At λ=0.3–0.7, capacity exceeds arrivals. Every switching strategy — fixed timer, greedy, random — scores ~0.97–0.99. GRPO sees zero reward variance across rollouts → zero gradient.
 
-```
-primary_team    Literal["Billing","Tech Support","Account","Product","Escalations"]
-priority        Literal["low","medium","high"]
-urgency         Literal["low","medium","high"]
-```
+### The stress scenario fix
 
----
+At λ=1.1, arrivals exceed capacity. Decisions matter:
 
-## Reward Function
-
-| Condition | Reward |
+| Control policy | Avg score (stress, 3 checkpoints) |
 |---|---|
-| Correct team | +0.6 |
-| Correct priority | +0.2 |
-| Correct urgency | +0.2 |
-| Wrong team | −0.3 |
-| Chose overloaded team (queue > 10) when better option exists | −0.2 |
+| Never switch | 0.58 |
+| Random switches | **0.680** ← pre-training LLM |
+| Smart heuristic | **0.803** ← training target |
+| **Gap** | **+0.123** — real GRPO gradient |
 
-Score is clamped to **[0.01, 0.99]** — strictly between 0 and 1 as required by the hackathon spec. Partial credit is given — an agent that gets the team right but misses priority still scores 0.6.
+### Training Setup
 
----
+- **Model**: Qwen2.5-1.5B-Instruct + BitsAndBytes 4-bit + LoRA (r=16)
+- **Framework**: HF TRL `GRPOTrainer` with `environment_factory` (multi-step tool-calling)
+- **Pattern**: `environment_factory=SmartSignalToolEnv` — TRL creates one env per rollout, runs the LLM tool-calling loop, then scores via `reward_func(environments)`
+- **Dataset**: 40 episodes — 10 easy + 10 medium + 20 stress (curriculum)
+- **Generations**: 4 rollouts per prompt, GRPO ranks them by score
+- **Runtime**: ~45 min on T4 GPU
 
-## Tasks
+> **Note on Unsloth**: Unsloth patches TRL's GRPOTrainer and removes `environment_factory` support. This project uses standard HF TRL + BitsAndBytes instead.
 
-### Easy (`task_type="easy"`)
-Clear, explicit keywords in the ticket body. All teams have balanced queue lengths. The correct team is unambiguous.
+### Results
 
-*Example*: "Invoice shows incorrect charge of $250 — please refund immediately" → **Billing / high / high**
+| | Before GRPO | After GRPO | Smart target |
+|---|---|---|---|
+| Stress avg | ~0.68 | ~0.80 | 0.803 |
+| Standard eval (easy/med/hard) | ~0.73 | ~0.80+ | — |
 
-### Medium (`task_type="medium"`)
-Multi-intent tickets requiring primary intent identification. Moderate team loads. Agent must determine which issue takes precedence.
-
-*Example*: "Can't log in AND have a billing question" → **Account / medium / medium** (login is primary)
-
-### Hard (`task_type="hard"`)
-Ambiguous signals + one or more teams overloaded (queue > 10). Agent must reason under load constraints and avoid the overloaded team.
-
-*Example*: "Things seem off since the update..." with Tech Support queue=15 → **Escalations / medium / medium**
-
-### Dynamic (free-form)
-Pass any ticket body to `reset()` and the environment infers the expected routing via rule-based analysis. Supports unlimited unique tickets.
+![GRPO reward curve](grpo_results.png)
 
 ---
 
-## Baseline Agent Performance (Qwen2.5-72B-Instruct)
+## Inference (Hackathon Grader)
 
-Achieved with a reasoning-first system prompt in `inference.py` (6-step decision pipeline with `<thinking>` scratchpad):
-
-| Task | Avg Score | Scenarios |
-|---|---|---|
-| Easy | **0.990** | 0.990 · 0.990 · 0.990 |
-| Medium | **0.990** | 0.990 · 0.990 · 0.990 |
-| Hard | **0.990** | 0.990 · 0.990 · 0.990 |
-| **Overall** | **0.990** | |
-
-> **Note:** Scores are clamped to `[0.01, 0.99]` by design — the hackathon spec requires scores strictly between 0 and 1. A perfect routing decision therefore returns 0.990, not 1.000.
->
-> The reasoning-first prompt (v2) solved the H002 domain-shift trap that single-shot prompting failed on. See `BASELINE_REPORT.md` for the full breakdown.
-
----
-
-## Setup
-
-### Local (Python)
-```bash
-cd ticket_router
-pip install -r server/requirements.txt
-uvicorn server.app:app --host 0.0.0.0 --port 8000
-```
-
-### Docker
-```bash
-docker build -t ticket_router-env:latest .
-docker run -p 8000:8000 ticket_router-env:latest
-```
-
-### Demo UI
-Open **http://localhost:8000/demo** — type any ticket, pick a routing, see your score instantly.
-
----
-
-## Running Inference
+The agent is called **3× per episode** at checkpoints (every `max_steps // 3` steps). At each checkpoint it receives the current grid state and outputs which intersections to switch.
 
 ```bash
-cd ticket_router
-export HF_TOKEN=your_hf_token
-export API_BASE_URL=https://router.huggingface.co/v1
-export MODEL_NAME=Qwen/Qwen2.5-72B-Instruct
+export HF_TOKEN=your_token
+export MODEL_NAME=sachan13harshit/smartsignal-grpo-qwen2.5-1.5b
 python inference.py
 ```
 
-Expected output:
+**Baseline scores (untrained Qwen2.5-72B, 3 checkpoints):**
+
+| Task | Avg Score |
+|---|---|
+| easy | 0.7249 |
+| medium | 0.7797 |
+| hard | 0.8164 |
+| **overall** | **0.7737** |
+
+---
+
+## Key Design Decisions
+
+**Neighbor pressure term**: `blocked + 0.3 × neighbor_pressure > active × 1.3 + 6`
+Prevents cascade congestion — switching one intersection early reduces the pressure that would spread to adjacent intersections.
+
+**3 checkpoints not 150**: Calling the LLM every step would be 150 API calls/episode. 3 checkpoints = 27 calls for 9 evaluation episodes, staying within practical inference budgets while still demonstrating multi-step reasoning.
+
+**Stress-only training**: Training on easy/medium is wasteful (reward saturated). Training exclusively on stress episodes means every GRPO update sees meaningful reward differences between rollouts.
+
+---
+
+## Files
+
 ```
-[START] task=easy_seed0 env=ticket_router model=Qwen/Qwen2.5-72B-Instruct
-[STEP] step=1 action={"primary_team":"Billing","priority":"high","urgency":"high"} reward=1.00 done=true error=null
-[END] success=true steps=1 score=0.990 rewards=1.00
-
-[START] task=medium_seed0 env=ticket_router model=Qwen/Qwen2.5-72B-Instruct
-[STEP] step=1 action={"primary_team":"Account","priority":"medium","urgency":"medium"} reward=1.00 done=true error=null
-[END] success=true steps=1 score=0.990 rewards=1.00
-
-=======================================================
-FINAL SCORES
-  easy    : avg=0.990  [0.990  0.990  0.990]
-  medium  : avg=0.990  [0.990  0.990  0.990]
-  hard    : avg=0.990  [0.990  0.990  0.990]
-  overall : avg=0.990
-=======================================================
+smartsignal/
+├── inference.py                     ← Hackathon grader entry point (multi-step, 3 checkpoints)
+├── SmartSignal_GRPO_Training.ipynb  ← GRPO training notebook (run in Colab T4)
+├── models.py                        ← TrafficSignalAction, TrafficSignalObservation
+├── openenv.yaml                     ← OpenEnv spec
+└── server/
+    ├── app.py                       ← FastAPI server
+    └── smartsignal_environment.py   ← Core environment (16 intersections, scoring, shock)
 ```
 
 ---
 
-## Running Tests
+## Quick Start
 
 ```bash
-cd ticket_router
-uv run --with pytest pytest tests/ -v
+# Run the environment server
+pip install -e .
+uvicorn server.app:app --host 0.0.0.0 --port 7860
+
+# Run inference against it
+export HF_TOKEN=hf_...
+python inference.py
 ```
 
-98 tests across 3 files:
+---
 
-| File | Coverage |
+## Links
+
+| Resource | URL |
 |---|---|
-| `tests/test_environment.py` | reset, step, episode boundary, perfect score for all 9 benchmark scenarios |
-| `tests/test_scoring.py` | `_compute_score`, `_compute_reward`, `_is_overloaded`, `infer_routing` |
-| `tests/test_scenarios.py` | scenario bank validity, seed indexing, realistic mean score baselines |
-
----
-
-## API Endpoints
-
-| Method | Path | Description |
-|---|---|---|
-| POST | `/reset` | Load a ticket scenario |
-| POST | `/step` | Submit routing decision |
-| GET | `/state` | Current environment state |
-| GET | `/schema` | Action/observation schemas |
-| GET | `/health` | Health check |
-| GET | `/demo` | Interactive web UI |
-| WS | `/ws` | WebSocket persistent session |
-
-### Reset parameters
-```json
-{
-  "task_type": "easy",
-  "seed": 0,
-  "ticket_body": "optional free-form ticket text",
-  "customer_tier": "standard"
-}
-```
-
----
-
-## Project Structure
-
-```
-ticket_router/
-├── Dockerfile                        ← Container definition
-├── inference.py                      ← LLM inference agent (score: 0.990)
-├── models.py                         ← TicketRouterAction, TicketRouterObservation
-├── openenv.yaml                      ← OpenEnv spec
-├── pyproject.toml                    ← Dependencies
-├── validate-submission.sh            ← Pre-submit validation script
-├── tests/
-│   ├── test_environment.py           ← Environment reset/step/scoring tests
-│   ├── test_scoring.py               ← Scoring function unit tests
-│   └── test_scenarios.py             ← Scenario bank + mean score tests
-└── server/
-    ├── app.py                        ← FastAPI app + demo UI
-    ├── ticket_router_environment.py  ← Core environment (15 scenarios + dynamic mode)
-    └── requirements.txt
-```
+| Live Demo (HF Space) | https://huggingface.co/spaces/sachan13harshit/smartsignal |
+| Trained Model | https://huggingface.co/sachan13harshit/smartsignal-grpo-qwen2.5-1.5b |
+| Training Notebook | `SmartSignal_GRPO_Training.ipynb` (open in Colab) |
+| Blog Post | https://huggingface.co/blog/sachan13harshit/smartsignal-grpo |
