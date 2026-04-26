@@ -1,14 +1,16 @@
 """
-inference.py — SmartSignal++ Decentralized Multi-Agent Traffic Signal Control
-=============================================================================
+inference.py — SmartSignal++ Multi-Step Traffic Signal Control
+==============================================================
 Evaluation script for the OpenEnv hackathon grader.
 
-Episode flow (per scenario):
-  1. reset() → LLM called ONCE with initial grid state → chooses a strategy
-  2. All steps → smart heuristic executes using the LLM's chosen strategy
-  3. Score = throughput efficiency in [0.01, 0.99] from obs.metadata["score"]
+Episode flow (per scenario, 150 steps):
+  Checkpoint 1 (step   1): LLM observes initial grid → decides which intersections to switch
+  Checkpoint 2 (step  51): LLM observes updated grid → adapts decisions
+  Checkpoint 3 (step 101): LLM observes updated grid → final decisions
+  Score = throughput efficiency in [0.01, 0.99] from obs.metadata["score"]
 
-This keeps inference fast: 1 LLM call × 9 episodes = 9 total API calls.
+This matches the GRPO training setup exactly:
+  3 LLM calls × 9 episodes = 27 total API calls
 
 Mandatory environment variables:
     HF_TOKEN      — Hugging Face / API key
@@ -53,121 +55,117 @@ BENCHMARK    = "smartsignal"
 TASK_TYPES = ["easy", "medium", "hard"]
 SEEDS      = [0, 1, 2]
 
-STRATEGIES = ["fixed", "greedy", "smart"]
+CHECKPOINT_INTERVAL = 50   # simulation steps between LLM decisions
+MAX_CHECKPOINTS     = 3    # total LLM decisions per episode
 
 SYSTEM_PROMPT = """\
-You are an expert traffic engineer controlling a 4×4 grid of 16 traffic intersections.
+You are a traffic signal controller managing a 4×4 city grid of 16 intersections (indices 0–15).
 
-Your job: analyse the initial grid state and choose the BEST control strategy.
+At each checkpoint you see the current grid state. Your task: decide which intersections to switch
+from their current phase to the opposite phase, to clear the most blocked vehicles.
 
-Available strategies:
-  "fixed"  — switch every 5 steps regardless of queues (simple timer)
-  "greedy" — switch when the blocked direction has more waiting vehicles than the active direction
-  "smart"  — switch when blocked vehicles + 0.3 × neighbor pressure exceeds active vehicles + 3
-             (neighbour-aware: prevents cascading congestion across adjacent intersections)
+How to read the grid:
+  phase NS  = North/South vehicles are currently moving; East/West are blocked
+  phase EW  = East/West vehicles are currently moving; North/South are blocked
+  * marker  = blocked direction has 4+ more vehicles than active direction → strong switch candidate
+  pressure  = average queue of neighboring intersections → high means cascade risk nearby
 
-Think step by step inside <thinking> tags, then output ONLY the strategy name.
+Think step by step inside <thinking> tags, then output ONLY the intersection indices to switch
+as comma-separated numbers (e.g. "3,7,12"). Use "none" if no switches are needed.
 
 <thinking>
-[Examine total congestion, directional imbalance, neighbor pressures, shock risk]
-[Choose the strategy that best addresses the current conditions]
+[Identify * markers — these are the clearest switch candidates]
+[Check high-pressure intersections — preemptive switching prevents cascades]
+[Avoid over-switching — unnecessary switches waste MIN_GREEN_TIME cycles]
 </thinking>
-fixed | greedy | smart
+3,7,12  ← example output format (replace with actual indices, or "none")
 """
 
 
-# ── Strategy executors ────────────────────────────────────────────────────────
+# ── Grid state formatter ──────────────────────────────────────────────────────
 
-def _fixed_actions(grid, step_number: int, threshold: int = 5) -> List[int]:
-    return [1 if step_number % threshold == 0 else 0 for _ in grid]
-
-
-def _greedy_actions(grid) -> List[int]:
-    actions = []
-    for cell in grid:
-        if cell.current_phase == 0:
-            blocked = cell.queue_east  + cell.queue_west
-            active  = cell.queue_north + cell.queue_south
-        else:
-            blocked = cell.queue_north + cell.queue_south
-            active  = cell.queue_east  + cell.queue_west
-        actions.append(1 if blocked > active + 2 else 0)
-    return actions
-
-
-def _smart_actions(grid) -> List[int]:
-    actions = []
-    for cell in grid:
-        if cell.current_phase == 0:
-            blocked = cell.queue_east  + cell.queue_west
-            active  = cell.queue_north + cell.queue_south
-        else:
-            blocked = cell.queue_north + cell.queue_south
-            active  = cell.queue_east  + cell.queue_west
-        actions.append(1 if blocked + 0.3 * cell.neighbor_pressure > active * 1.3 + 6 else 0)
-    return actions
-
-
-def _run_strategy(strategy: str, grid, step_number: int) -> List[int]:
-    if strategy == "fixed":
-        return _fixed_actions(grid, step_number)
-    elif strategy == "greedy":
-        return _greedy_actions(grid)
-    else:
-        return _smart_actions(grid)
-
-
-# ── LLM: choose strategy once per episode ────────────────────────────────────
-
-def _build_strategy_prompt(obs) -> str:
+def _format_checkpoint_state(obs, checkpoint: int, current_score: float) -> str:
+    total_q = sum(
+        cell.queue_north + cell.queue_south + cell.queue_east + cell.queue_west
+        for cell in obs.grid
+    )
     lines = [
-        f"Task: {obs.task_type.upper()} | Max steps: {obs.max_steps}",
-        f"Total initial congestion: {obs.total_congestion}",
+        f"Step {obs.step_number}/{obs.max_steps} | "
+        f"Checkpoint {checkpoint + 1}/{MAX_CHECKPOINTS} | "
+        f"Score so far: {current_score:.4f} | "
+        f"Total queued: {total_q}",
         "",
-        "Initial grid state (row,col | phase | N  S  E  W | neighbor_pressure):",
+        "Grid (idx | row,col | phase | N  S  E  W | neighbor_pressure | * = switch candidate):",
     ]
     for cell in obs.grid:
-        phase = "NS↕" if cell.current_phase == 0 else "EW↔"
+        i  = cell.row * 4 + cell.col
+        ph = cell.current_phase
+        if ph == 0:   # NS active
+            blocked = cell.queue_east  + cell.queue_west
+            active  = cell.queue_north + cell.queue_south
+        else:         # EW active
+            blocked = cell.queue_north + cell.queue_south
+            active  = cell.queue_east  + cell.queue_west
+        flag      = " *" if blocked > active + 4 else ""
+        phase_str = "NS" if ph == 0 else "EW"
         lines.append(
-            f"  ({cell.row},{cell.col}) {phase}  "
+            f"  [{i:2d}] ({cell.row},{cell.col}) {phase_str}  "
             f"N:{cell.queue_north:2d} S:{cell.queue_south:2d} "
             f"E:{cell.queue_east:2d} W:{cell.queue_west:2d}  "
-            f"pressure:{cell.neighbor_pressure:.1f}"
+            f"pressure:{cell.neighbor_pressure:.1f}{flag}"
         )
-    if obs.task_type == "hard":
-        lines.append("\nWARNING: A traffic shock (sudden surge) will hit a random intersection at step 60.")
-    lines.append("\nChoose the best strategy: fixed | greedy | smart")
+    if obs.task_type == "hard" and obs.step_number < 60:
+        lines.append("\nWARNING: Traffic shock incoming at step 60 — plan ahead.")
+    lines.append("\nWhich intersections should switch phase? (comma-separated indices 0-15, or \"none\")")
     return "\n".join(lines)
 
 
-def _ask_llm_for_strategy(client: OpenAI, obs) -> tuple[str, Optional[str]]:
-    """Call LLM once; returns (strategy_name, error_or_None)."""
+# ── LLM: decide which intersections to switch at each checkpoint ──────────────
+
+def _ask_llm_for_control(
+    client: OpenAI,
+    obs,
+    checkpoint: int,
+    current_score: float,
+) -> tuple[List[int], Optional[str]]:
+    """Call LLM at a checkpoint; returns (phase_actions list, error_or_None)."""
     try:
+        state_text = _format_checkpoint_state(obs, checkpoint, current_score)
         resp = client.chat.completions.create(
             model=MODEL_NAME,
             messages=[
                 {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user",   "content": _build_strategy_prompt(obs)},
+                {"role": "user",   "content": state_text},
             ],
             temperature=0.2,
-            max_tokens=300,
+            max_tokens=200,
             timeout=30.0,
         )
-        raw = (resp.choices[0].message.content or "").strip().lower()
+        raw = (resp.choices[0].message.content or "").strip()
 
         # Strip thinking block
         if "</thinking>" in raw:
             raw = raw.split("</thinking>", 1)[-1].strip()
 
-        # Extract strategy name
-        for s in STRATEGIES:
-            if s in raw:
-                return s, None
+        # "none" → no switches
+        if raw.lower().strip() in ("none", "n/a", ""):
+            return [0] * 16, None
 
-        return "smart", "parse_failed_used_smart"
+        # Extract intersection indices 0–15
+        nums = re.findall(r"\b(1?[0-9])\b", raw)
+        idxs = list(set(int(n) for n in nums if 0 <= int(n) <= 15))
+
+        if not idxs:
+            return [0] * 16, "parse_failed_no_switches"
+
+        phase_actions = [0] * 16
+        for i in idxs:
+            phase_actions[i] = 1
+        return phase_actions, None
+
     except Exception as exc:
         print(f"[LLM_ERROR] {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
-        return "smart", f"llm_error_used_smart"
+        return [0] * 16, "llm_error_no_switches"
 
 
 # ── Logging ───────────────────────────────────────────────────────────────────
@@ -206,33 +204,62 @@ def run_episode(
     log_start(task=task_label, model=MODEL_NAME)
     t0 = time.monotonic()
 
-    # 1. Reset and ask LLM once for strategy
     obs = env.reset(task_type=task_type, seed=seed)
-    strategy, llm_error = _ask_llm_for_strategy(client, obs)
-    print(f"[INFO] task={task_label} strategy_chosen={strategy}", flush=True)
 
-    # 2. Run full episode with chosen strategy (no more LLM calls)
-    all_rewards: List[float] = []
-    step        = 0
-    final_score = 0.0
+    # Adapt interval so every difficulty level gets exactly MAX_CHECKPOINTS decisions.
+    # easy=50 steps → interval=16, medium=100 → interval=33, hard=150 → interval=50
+    ckpt_interval = max(1, obs.max_steps // MAX_CHECKPOINTS)
+
+    all_rewards:   List[float] = []
+    step           = 0
+    final_score    = 0.0
+    current_score  = 0.0
+    checkpoint     = 0
+    phase_actions  = [0] * 16   # switches decided at each checkpoint
+    llm_error: Optional[str] = None
 
     while not obs.done:
         step += 1
-        actions    = _run_strategy(strategy, obs.grid, obs.step_number)
-        action_obj = TrafficSignalAction(phase_actions=actions)
+        is_checkpoint = (step - 1) % ckpt_interval == 0 and checkpoint < MAX_CHECKPOINTS
+
+        if is_checkpoint:
+            # Ask LLM which intersections to switch
+            phase_actions, llm_error = _ask_llm_for_control(client, obs, checkpoint, current_score)
+            switched = [i for i, a in enumerate(phase_actions) if a == 1]
+            print(
+                f"[INFO] task={task_label} ckpt={checkpoint + 1}/{MAX_CHECKPOINTS} "
+                f"switch={switched} score_so_far={current_score:.4f}",
+                flush=True,
+            )
+            checkpoint   += 1
+            apply_actions = phase_actions
+        else:
+            apply_actions = [0] * 16   # hold phases between checkpoints
+
+        action_obj = TrafficSignalAction(phase_actions=apply_actions)
         obs        = env.step(action_obj)
 
         reward = float(obs.reward) if obs.reward is not None else 0.0
         all_rewards.append(reward)
-        final_score = obs.metadata.get("score", 0.0)
+        current_score = obs.metadata.get("score", 0.0)
+        final_score   = current_score
 
-        action_str = json.dumps(actions, separators=(",", ":"))
-        # Only log first step and last 2 steps to keep output clean
-        if step <= 1 or obs.done or step == len(all_rewards):
-            error_field = llm_error if step == 1 else None
-            log_step(step=step, action=action_str, reward=reward, done=obs.done, error=error_field)
+        # Log at checkpoint steps and the final step
+        if is_checkpoint or obs.done:
+            action_str = json.dumps(apply_actions, separators=(",", ":"))
+            log_step(
+                step=step,
+                action=action_str,
+                reward=reward,
+                done=obs.done,
+                error=llm_error if is_checkpoint else None,
+            )
         elif step == 2:
-            print(f"[INFO]  ... running {obs.max_steps - 2} more steps with strategy={strategy} ...", flush=True)
+            print(
+                f"[INFO]  ... holding phases for {ckpt_interval - 1} steps, "
+                f"next LLM decision at step {ckpt_interval + 1} ...",
+                flush=True,
+            )
 
     elapsed = time.monotonic() - t0
     success = final_score >= 0.5
